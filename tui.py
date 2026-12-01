@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Dual-Pane Curses TUI Entrypoint:
-  - Handles keyboard navigation and command routing only.
-  - Delegates rendering to `dashboard.py` and operations to dedicated modules.
+  - Handles keyboard navigation and command routing.
+  - Supports connecting either active pane (A or B) to SSH/SFTP and disconnecting back to local.
+  - Uses blocking character-by-character input for SSH prompts so prompts never vanish mid-typing.
 """
 
 import os
@@ -178,33 +179,54 @@ class FileCopierTUI:
         self.worker_thread.start()
 
     def _prompt_input(self, label: str, secret: bool = False) -> str:
+        """
+        Reads interactive prompt input reliably using blocking `getch()`
+        so `timeout(250)` from the main render loop never cuts prompts short.
+        """
         h, w = self.stdscr.getmaxyx()
-        self.stdscr.attron(curses.A_REVERSE)
-        self.stdscr.addstr(h - 1, 0, " " * (w - 1))
-        self.stdscr.addstr(h - 1, 0, f"{label}: ")
-        self.stdscr.attroff(curses.A_REVERSE)
-        self.stdscr.refresh()
-
-        if not secret:
-            curses.echo()
+        curses.flushinp()
+        self.stdscr.timeout(-1)
         curses.curs_set(1)
-        try:
-            raw = self.stdscr.getstr(h - 1, len(label) + 2, 120)
-            return raw.decode("utf-8", errors="ignore").strip()
-        finally:
-            curses.noecho()
-            curses.curs_set(0)
+        buf = ""
 
-    def _connect_pane_b_ssh(self):
-        host = self._prompt_input("SSH Host / IP")
+        try:
+            while True:
+                shown = ("*" * len(buf)) if secret else buf
+                prompt_text = f"{label}: {shown}"
+                self.stdscr.attron(curses.A_REVERSE)
+                self.stdscr.addstr(h - 1, 0, " " * (w - 1))
+                self.stdscr.addstr(h - 1, 0, prompt_text[: w - 1])
+                self.stdscr.attroff(curses.A_REVERSE)
+                self.stdscr.refresh()
+
+                ch = self.stdscr.getch()
+                if ch in (10, 13):  # Enter
+                    return buf.strip()
+                elif ch == 27:  # Esc
+                    return ""
+                elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                    buf = buf[:-1]
+                elif 32 <= ch <= 126:
+                    buf += chr(ch)
+        finally:
+            curses.curs_set(0)
+            self.stdscr.timeout(250)
+
+    def _connect_active_pane_ssh(self):
+        target_key = self.active_key
+        host = self._prompt_input(f"[Pane {target_key}] SSH Host / IP")
         if not host:
+            self.log("SSH connect cancelled.")
             return
         port_str = self._prompt_input("SSH Port [22]") or "22"
         user = self._prompt_input("SSH Username")
+        if not user:
+            self.log("SSH connect cancelled (no username).")
+            return
         password = self._prompt_input("SSH Password", secret=True)
         remote_path = self._prompt_input("Remote Directory [.]") or "."
 
-        self.log(f"Connecting Pane B to {user}@{host}:{port_str}...")
+        self.log(f"Connecting Pane {target_key} to {user}@{host}:{port_str}...")
         self.dashboard.render(self.stdscr, self)
         try:
             client, sftp = open_sftp_session(host, int(port_str), user, password)
@@ -217,7 +239,10 @@ class FileCopierTUI:
                 port=int(port_str),
                 user=user,
             )
-            self.panes["B"].link_mgr.stop_monitor()
+            self.panes[target_key].link_mgr.stop_monitor()
+            if self.panes[target_key].session.ssh_client:
+                self.panes[target_key].session.ssh_client.close()
+
             link_mgr = LinkManager(
                 is_ssh=True,
                 ssh_client=client,
@@ -228,11 +253,30 @@ class FileCopierTUI:
                 cwd=sess.cwd(),
             )
             link_mgr.start_monitor()
-            self.panes["B"] = PaneContext("B", sess, link_mgr)
-            self.panes["B"].refresh()
-            self.log(f"Pane B connected: {sess.whoami()}:{sess.cwd()}")
+            self.panes[target_key] = PaneContext(target_key, sess, link_mgr)
+            self.panes[target_key].refresh()
+            self.log(f"Pane {target_key} connected: {sess.whoami()}:{sess.cwd()}")
         except Exception as e:
             self.log(f"SSH connect failed: {e}")
+
+    def _disconnect_active_pane(self):
+        target_key = self.active_key
+        p = self.panes[target_key]
+        if not p.session.is_ssh:
+            self.log(f"Pane {target_key} is already in LOCAL mode.")
+            return
+
+        p.link_mgr.stop_monitor()
+        if p.session.ssh_client:
+            p.session.ssh_client.close()
+
+        local_dir = os.getcwd()
+        sess = FileSession(local_dir, is_ssh=False)
+        link_mgr = LinkManager(is_ssh=False, cwd=local_dir)
+        link_mgr.start_monitor()
+        self.panes[target_key] = PaneContext(target_key, sess, link_mgr)
+        self.panes[target_key].refresh()
+        self.log(f"Pane {target_key} switched back to LOCAL: {local_dir}")
 
     def execute_command(self, raw_cmd: str):
         raw_cmd = raw_cmd.strip()
@@ -260,7 +304,7 @@ class FileCopierTUI:
                     "cd <dir> | ls [dir] | pwd | cwd | whoami | "
                     "copy/xcopy/scopy <src> [dst] | gcopy <src> [dst] | mv <src> [dst] | "
                     "rm <path> | mkdir <dir> | compare <a> [b] | algo <crc32|md5|sha256> | "
-                    "get link | show link | link speed | connect | pane a|b | cancel | quit"
+                    "get link | show link | link speed | connect | disconnect | pane a|b | cancel | quit"
                 )
 
             elif cmd == "algo" and args:
@@ -278,7 +322,10 @@ class FileCopierTUI:
                     self.log(f"Switched active pane to {target}")
 
             elif cmd == "connect":
-                self._connect_pane_b_ssh()
+                self._connect_active_pane_ssh()
+
+            elif cmd == "disconnect":
+                self._disconnect_active_pane()
 
             elif cmd == "cancel":
                 self.cancel_event.set()
@@ -454,10 +501,10 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
-            app.panes["A"].link_mgr.stop_monitor()
-            app.panes["B"].link_mgr.stop_monitor()
-            if app.panes["B"].session.ssh_client:
-                app.panes["B"].session.ssh_client.close()
+            for key in ("A", "B"):
+                app.panes[key].link_mgr.stop_monitor()
+                if app.panes[key].session.ssh_client:
+                    app.panes[key].session.ssh_client.close()
 
     curses.wrapper(_wrapped)
 
