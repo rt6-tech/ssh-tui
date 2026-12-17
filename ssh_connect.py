@@ -3,9 +3,12 @@
 Dedicated SSH / SFTP Connection Module:
   - Performs a plain TCP reachability check before SSH handshake.
   - Authenticates via Paramiko and returns connected SSH/SFTP clients.
+  - Supports blank-user-first fallback to $USER when username is omitted.
 """
 
+import os
 import socket
+import getpass
 
 
 def connect_ssh(host: str, port: int, user: str, password: str):
@@ -56,7 +59,18 @@ def connect_ssh(host: str, port: int, user: str, password: str):
 
 
 def open_sftp_session(host: str, port: int, user: str, password: str):
-    """Convenience helper returning `(ssh_client, sftp_client)`."""
-    client = connect_ssh(host, port, user, password)
-    sftp = client.open_sftp()
-    return client, sftp
+    """
+    Opens `(ssh_client, sftp_client, effective_user)`.
+    If `user` is blank, tries blank username first, then falls back to `$USER`.
+    """
+    if user:
+        client = connect_ssh(host, port, user, password)
+        return client, client.open_sftp(), user
+
+    fallback_user = os.environ.get("USER") or getpass.getuser()
+    try:
+        client = connect_ssh(host, port, "", password)
+        return client, client.open_sftp(), ""
+    except PermissionError:
+        client = connect_ssh(host, port, fallback_user, password)
+        return client, client.open_sftp(), fallback_user

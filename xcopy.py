@@ -2,6 +2,11 @@
 """
 Universal xcopy Engine:
   - Builds upfront CopyJob list (`build_file_list`).
+  - Handles destination collisions:
+      * Compares checksums if destination file already exists.
+      * Aborts copy if checksums match ("abort copying as file already exists").
+      * Otherwise renames existing destination file to `<stem>_<uuid_1><ext>`
+        and copies incoming file as `<stem>_<uuid_2><ext>`.
   - Runs 3 concurrent workers (Hasher -> Copier -> Verifier) in local mode.
   - Runs gracefully (1 file at a time over active channel) in SSH/Paramiko mode.
   - Exposes `run_single_job()` for `gcopy` and `mover`.
@@ -10,6 +15,7 @@ Universal xcopy Engine:
 import os
 import stat
 import time
+import uuid
 import queue
 import threading
 from dataclasses import dataclass
@@ -31,8 +37,88 @@ class CopyJob:
     src_crc: Optional[Union[int, str]] = None
     dst_crc: Optional[Union[int, str]] = None
     verified: bool = False
+    aborted_duplicate: bool = False
+    renamed_from: Optional[str] = None
+    renamed_to: Optional[str] = None
     speed_mbps: float = 0.0
     error: Optional[str] = None
+
+
+def _short_uuid() -> str:
+    return uuid.uuid4().hex[:8]
+
+
+def _with_uuid_suffix(path: str, uid: str, is_sftp: bool = False) -> str:
+    if is_sftp:
+        if "/" in path:
+            parent, name = path.rsplit("/", 1)
+            stem, ext = os.path.splitext(name)
+            return f"{parent}/{stem}_{uid}{ext}"
+        stem, ext = os.path.splitext(path)
+        return f"{stem}_{uid}{ext}"
+
+    parent = os.path.dirname(path)
+    name = os.path.basename(path)
+    stem, ext = os.path.splitext(name)
+    return os.path.join(parent, f"{stem}_{uid}{ext}")
+
+
+def _dst_exists(path: str, sftp=None) -> bool:
+    if sftp is None:
+        return os.path.exists(path) or os.path.islink(path)
+    try:
+        sftp.stat(path)
+        return True
+    except IOError:
+        return False
+
+
+def _rename_dst(old_path: str, new_path: str, sftp=None):
+    if sftp is None:
+        os.replace(old_path, new_path)
+    else:
+        sftp.rename(old_path, new_path)
+
+
+def _resolve_destination_collision(
+    job: CopyJob,
+    dst_sftp=None,
+    notify: Optional[Callable[[str, CopyJob], None]] = None,
+) -> bool:
+    """
+    Checks if `job.dst_path` already exists.
+      - Returns False if checksums match (aborts copy as duplicate).
+      - Returns True if no collision exists, OR after renaming existing file to
+        `<stem>_<uuid_1><ext>` and updating `job.dst_path` to `<stem>_<uuid_2><ext>`.
+    """
+    if not _dst_exists(job.dst_path, sftp=dst_sftp):
+        return True
+
+    existing_crc = compute_file_checksum(job.dst_path, algo=job.algo, sftp=dst_sftp)
+    if verify_checksums(job.src_crc, existing_crc):
+        job.aborted_duplicate = True
+        job.verified = False
+        job.error = f"Abort copying as file already exists: {job.rel_path}"
+        if notify:
+            notify("aborted_duplicate", job)
+        return False
+
+    uuid_1 = _short_uuid()
+    uuid_2 = _short_uuid()
+    is_sftp = dst_sftp is not None
+
+    old_dst = job.dst_path
+    renamed_existing = _with_uuid_suffix(old_dst, uuid_1, is_sftp=is_sftp)
+    new_incoming_dst = _with_uuid_suffix(old_dst, uuid_2, is_sftp=is_sftp)
+
+    _rename_dst(old_dst, renamed_existing, sftp=dst_sftp)
+    job.renamed_from = os.path.basename(old_dst)
+    job.renamed_to = f"{os.path.basename(renamed_existing)} & {os.path.basename(new_incoming_dst)}"
+    job.dst_path = new_incoming_dst
+
+    if notify:
+        notify("renamed_collision", job)
+    return True
 
 
 def build_file_list(
@@ -175,7 +261,7 @@ def run_single_job(
     emit: Optional[Callable[[str, CopyJob], None]] = None,
     cancel: Optional[threading.Event] = None,
 ) -> CopyJob:
-    """Executes Hash -> Copy -> Verify for a single CopyJob."""
+    """Executes Hash -> Collision Check -> Copy -> Verify for a single CopyJob."""
     notify = emit or (lambda stage, j: None)
 
     if cancel and cancel.is_set():
@@ -186,6 +272,18 @@ def run_single_job(
         notify("hashed", job)
     except Exception as e:
         job.error = f"Checksum error: {e}"
+        notify("failed", job)
+        return job
+
+    if cancel and cancel.is_set():
+        return job
+
+    try:
+        should_proceed = _resolve_destination_collision(job, dst_sftp=dst_sftp, notify=notify)
+        if not should_proceed:
+            return job
+    except Exception as e:
+        job.error = f"Collision check error: {e}"
         notify("failed", job)
         return job
 
@@ -264,6 +362,12 @@ def _run_normal_pipeline(
                 break
             job: CopyJob = item
             try:
+                should_proceed = _resolve_destination_collision(job, dst_sftp=None, notify=emit)
+                if not should_proceed:
+                    with results_lock:
+                        results.append(job)
+                    continue
+
                 _copy_stream(job, None, None, emit=emit, cancel=cancel)
                 emit("copied", job)
                 q_verify.put(job)

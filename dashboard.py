@@ -2,7 +2,7 @@
 """
 Live Telemetry & Curses Dashboard Renderer:
   - Tracks real-time xcopy/gcopy/mover stage counts, rolling speed, and ETA.
-  - Renders the top status bar, progress gauge, dual panes, and activity log.
+  - Delegates color styling to `color.py` and spinner frames to `anim.py`.
 """
 
 import time
@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 
 from xcopy import CopyJob
 from utils import fmt_bytes, fmt_speed, fmt_eta
+from color import ThemeColors
+from anim import SpinnerAnimator
 
 
 @dataclass
@@ -57,6 +59,9 @@ class Dashboard:
     def __init__(self):
         self._lock = threading.Lock()
         self.metrics = TransferMetrics()
+        self.theme = ThemeColors()
+        self.spinner = SpinnerAnimator()
+        self.loading_dir = False
 
     def start_batch(self, mode: str, jobs: list[CopyJob] | None = None):
         with self._lock:
@@ -92,14 +97,15 @@ class Dashboard:
                 m.verified_files += 1
             elif stage == "moved":
                 m.moved_files += 1
-            elif stage == "failed":
+            elif stage in ("failed", "aborted_duplicate"):
                 m.failed_files += 1
 
     def render(self, stdscr, tui_state):
+        self.theme.init()
         stdscr.erase()
         h, w = stdscr.getmaxyx()
         if h < 16 or w < 64:
-            stdscr.addstr(0, 0, "Terminal too small (need >= 64x16)")
+            stdscr.addstr(0, 0, "Terminal too small (need >= 64x16)", self.theme.yellow())
             stdscr.refresh()
             return
 
@@ -108,8 +114,10 @@ class Dashboard:
 
         with self._lock:
             m = self.metrics
+            is_busy = m.active or self.loading_dir
+            spin = self.spinner.current(is_busy)
+            activity_tag = "LOADING DIR" if self.loading_dir else m.mode
             speed_str = fmt_speed(m.current_speed_mbps)
-            mode_str = m.mode
             total_f = max(m.total_files, m.hashed_files, m.verified_files + m.failed_files)
             done_f = m.verified_files + m.failed_files
             rem_bytes = max(0, m.total_bytes - m.completed_bytes)
@@ -122,28 +130,37 @@ class Dashboard:
 
         # Row 0: Top Header
         header = (
-            f" [{pane.name}] USER: {pane.session.whoami()} | "
-            f"MODE: {mode_str} | SPEED: {speed_str} | ETA: {eta_str}"
+            f" {spin} [{pane.name}] USER: {pane.session.whoami()} | "
+            f"MODE: {activity_tag} | SPEED: {speed_str} | ETA: {eta_str}"
         )
-        stdscr.attron(curses.A_REVERSE)
-        stdscr.addstr(0, 0, header[: w - 1].ljust(w - 1))
-        stdscr.attroff(curses.A_REVERSE)
+        header_attr = (
+            self.theme.magenta(curses.A_BOLD | curses.A_REVERSE)
+            if is_busy
+            else self.theme.cyan(curses.A_BOLD | curses.A_REVERSE)
+        )
+        stdscr.addstr(0, 0, header[: w - 1].ljust(w - 1), header_attr)
 
         # Row 1: PWD (parent root) vs CWD (current directory)
         paths_line = f" PWD(root): {pane.session.pwd()}   CWD: {pane.session.cwd()}"
-        stdscr.addstr(1, 0, paths_line[: w - 1])
+        stdscr.addstr(1, 0, paths_line[: w - 1], self.theme.blue())
 
         # Row 2: Link health & worker counters
+        link_attr = (
+            self.theme.yellow()
+            if "CLOSED" in link_txt or "UNKNOWN" in link_txt
+            else self.theme.cyan()
+        )
         link_line = f" {link_txt}  |  {counters}"
-        stdscr.addstr(2, 0, link_line[: w - 1])
+        stdscr.addstr(2, 0, link_line[: w - 1], link_attr)
 
         # Row 3: Progress bar
         ratio = (done_f / total_f) if total_f > 0 else 0.0
         bar_w = max(10, min(30, w // 4))
         filled = int(bar_w * min(1.0, ratio))
         bar = "#" * filled + "-" * (bar_w - filled)
-        prog_line = f" [{bar}] {done_f}/{total_f} ({ratio * 100:5.1f}%) {cur_file}"
-        stdscr.addstr(3, 0, prog_line[: w - 1])
+        spin_prefix = f"{spin} " if is_busy else ""
+        prog_line = f" {spin_prefix}[{bar}] {done_f}/{total_f} ({ratio * 100:5.1f}%) {cur_file}"
+        stdscr.addstr(3, 0, prog_line[: w - 1], self.theme.magenta() if is_busy else self.theme.blue())
 
         # Dual Panes
         mid_x = w // 2
@@ -157,9 +174,14 @@ class Dashboard:
             p = tui_state.panes[key]
             is_act = key == tui_state.active_key
             tag = "SSH" if p.session.is_ssh else "LOCAL"
-            title = f" {'*' if is_act else ' '}Pane {key} [{tag}]: {p.session.cwd()} "
-            attr = curses.A_BOLD | (curses.A_UNDERLINE if is_act else 0)
-            stdscr.addstr(header_row, x_start, title[:box_w].ljust(box_w), attr)
+            sort_tag = p.session.sort_label()
+            title = f" {'*' if is_act else ' '}Pane {key} [{tag}|{sort_tag}]: {p.session.cwd()} "
+            title_attr = (
+                self.theme.cyan(curses.A_BOLD | curses.A_UNDERLINE)
+                if is_act
+                else self.theme.blue(curses.A_BOLD)
+            )
+            stdscr.addstr(header_row, x_start, title[:box_w].ljust(box_w), title_attr)
 
             if p.cursor < p.scroll:
                 p.scroll = p.cursor
@@ -176,26 +198,34 @@ class Dashboard:
                 sz = "<DIR>" if ent.is_dir else fmt_bytes(ent.size)
                 name_space = max(5, box_w - 12)
                 line = f"{prefix}{ent.name[:name_space]:<{name_space}} {sz:>7}"
+
                 if is_act and ent_idx == p.cursor:
-                    stdscr.attron(curses.A_REVERSE)
-                    stdscr.addstr(y, x_start, line[:box_w])
-                    stdscr.attroff(curses.A_REVERSE)
+                    stdscr.addstr(
+                        y,
+                        x_start,
+                        line[:box_w],
+                        self.theme.yellow(curses.A_BOLD | curses.A_REVERSE),
+                    )
                 else:
-                    stdscr.addstr(y, x_start, line[:box_w])
+                    row_attr = self.theme.cyan() if ent.is_dir else self.theme.blue()
+                    stdscr.addstr(y, x_start, line[:box_w], row_attr)
 
         for y in range(header_row, list_bottom):
-            stdscr.addch(y, mid_x - 1, "|")
+            stdscr.addch(y, mid_x - 1, "|", self.theme.blue())
 
         # Log panel
-        stdscr.hline(list_bottom, 0, "-", w - 1)
+        stdscr.hline(list_bottom, 0, "-", w - 1, self.theme.blue())
         with tui_state.lock:
             recent_logs = tui_state.logs[-(log_height - 1) :]
         for idx, line in enumerate(recent_logs):
-            stdscr.addstr(list_bottom + 1 + idx, 0, line[: w - 1])
+            stdscr.addstr(list_bottom + 1 + idx, 0, line[: w - 1], self.theme.for_log_line(line))
 
         # Command prompt
         prompt = f"[{tui_state.active_key}]$ {tui_state.cmd_buffer}"
-        stdscr.attron(curses.A_BOLD)
-        stdscr.addstr(h - 1, 0, prompt[: w - 1].ljust(w - 1))
-        stdscr.attroff(curses.A_BOLD)
+        stdscr.addstr(
+            h - 1,
+            0,
+            prompt[: w - 1].ljust(w - 1),
+            self.theme.magenta(curses.A_BOLD),
+        )
         stdscr.refresh()

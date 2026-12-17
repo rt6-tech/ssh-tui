@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
 """
-Session Navigation & Identity Module:
-  - pwd    : Anchored parent/initial root path (stays fixed).
-  - cwd    : Current working directory (updates on `cd`).
-  - cd     : Changes `cwd`.
-  - ls     : Lists directory contents without changing `cwd`.
-  - whoami : Returns active local or SSH user identity.
+Session Navigation, Sorting, Change-Detection & Identity Module:
+  - pwd           : Anchored parent/initial root path (stays fixed).
+  - cwd           : Current working directory (updates on `cd`).
+  - cd            : Changes `cwd`.
+  - ls            : Lists directory contents sorted by active `sort_mode`.
+  - dir_signature : Lightweight snapshot hash/tuple to detect folder modifications.
+  - whoami        : Returns active local or SSH user identity.
+
+Supported sort modes (case-insensitive):
+  - 'name' / 'n'                 : Alphabetical (directories first)
+  - 's' / 'sd' / 'sfd'           : Size descending (default when 's' selected)
+  - 'sa' / 'sfa'                 : Size ascending
+  - 'stn' / 'sdn' / 'stdn'       : Creation date/time, newer first
+  - 'sto' / 'sdo' / 'stdo'       : Creation date/time, older first
 """
 
 import os
@@ -15,6 +23,30 @@ import posixpath
 from dataclasses import dataclass
 from typing import Optional
 
+SORT_ALIASES: dict[str, str] = {
+    "name": "name",
+    "n": "name",
+    "s": "sd",
+    "sd": "sd",
+    "sfd": "sd",
+    "sa": "sa",
+    "sfa": "sa",
+    "stn": "stn",
+    "sdn": "stn",
+    "stdn": "stn",
+    "sto": "sto",
+    "sdo": "sto",
+    "stdo": "sto",
+}
+
+SORT_LABELS: dict[str, str] = {
+    "name": "NAME",
+    "sd": "SIZE DESC",
+    "sa": "SIZE ASC",
+    "stn": "DATE NEWEST",
+    "sto": "DATE OLDEST",
+}
+
 
 @dataclass
 class DirEntry:
@@ -22,6 +54,16 @@ class DirEntry:
     is_dir: bool
     size: int
     mode: int
+    created_at: float = 0.0
+
+
+def _extract_created_ts(st) -> float:
+    """Extracts creation/birth timestamp if available, falling back to ctime/mtime."""
+    for attr in ("st_birthtime", "st_ctime", "st_mtime"):
+        val = getattr(st, attr, None)
+        if val is not None:
+            return float(val)
+    return 0.0
 
 
 class FileSession:
@@ -40,7 +82,8 @@ class FileSession:
         self.sftp = sftp_client
         self.host = host
         self.port = port
-        self.user = user or getpass.getuser()
+        self.user = user if is_ssh else (user or getpass.getuser())
+        self.sort_mode: str = "name"
 
         if self.is_ssh:
             clean = root_path.strip() or "."
@@ -56,6 +99,54 @@ class FileSession:
                 raise FileNotFoundError(f"Initial directory not found: {resolved}")
             self._pwd: str = resolved
             self._cwd: str = resolved
+
+    def set_sort(self, mode: str) -> str:
+        key = mode.strip().lower()
+        if key not in SORT_ALIASES:
+            raise ValueError(
+                f"Unknown sort mode '{mode}'. Use: s/sd/sfd, sa/sfa, stn/sdn/stdn, sto/sdo/stdo, or name"
+            )
+        self.sort_mode = SORT_ALIASES[key]
+        return self.sort_mode
+
+    def sort_label(self) -> str:
+        return SORT_LABELS.get(self.sort_mode, self.sort_mode.upper())
+
+    def _sort_entries(self, entries: list[DirEntry]):
+        mode = self.sort_mode
+        if mode == "sd":
+            entries.sort(key=lambda e: (not e.is_dir, -e.size, e.name.lower()))
+        elif mode == "sa":
+            entries.sort(key=lambda e: (not e.is_dir, e.size, e.name.lower()))
+        elif mode == "stn":
+            entries.sort(key=lambda e: (not e.is_dir, -e.created_at, e.name.lower()))
+        elif mode == "sto":
+            entries.sort(key=lambda e: (not e.is_dir, e.created_at, e.name.lower()))
+        else:
+            entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
+
+    def dir_signature(self, target: Optional[str] = None) -> tuple:
+        """Returns a lightweight signature of directory mtime + children metadata."""
+        scan_path = self.resolve_path(target)
+        if self.is_ssh:
+            st = self.sftp.stat(scan_path)
+            children = sorted(
+                (a.filename, a.st_size or 0, a.st_mtime or 0, a.st_mode or 0)
+                for a in self.sftp.listdir_attr(scan_path)
+            )
+            return (scan_path, getattr(st, "st_mtime", 0), tuple(children))
+
+        st = os.stat(scan_path)
+        items = []
+        with os.scandir(scan_path) as it:
+            for entry in it:
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                    items.append((entry.name, est.st_size, est.st_mtime_ns, est.st_mode))
+                except OSError:
+                    continue
+        items.sort()
+        return (scan_path, st.st_mtime_ns, st.st_ctime_ns, tuple(items))
 
     def resolve_path(self, target: Optional[str] = None) -> str:
         if not target or target == ".":
@@ -83,7 +174,10 @@ class FileSession:
         return self._cwd
 
     def whoami(self) -> str:
-        return f"{self.user}@{self.host}" if self.is_ssh else getpass.getuser()
+        if self.is_ssh:
+            u = self.user if self.user else "(blank)"
+            return f"{u}@{self.host}"
+        return getpass.getuser()
 
     def cd(self, target: str = "~") -> str:
         new_path = self.resolve_path(target)
@@ -121,6 +215,7 @@ class FileSession:
                         is_dir=False,
                         size=st.st_size,
                         mode=st.st_mode,
+                        created_at=_extract_created_ts(st),
                     )
                 ]
 
@@ -131,6 +226,7 @@ class FileSession:
                         is_dir=stat.S_ISDIR(attr.st_mode),
                         size=attr.st_size or 0,
                         mode=attr.st_mode or 0,
+                        created_at=_extract_created_ts(attr),
                     )
                 )
         else:
@@ -145,6 +241,7 @@ class FileSession:
                         is_dir=False,
                         size=st.st_size,
                         mode=st.st_mode,
+                        created_at=_extract_created_ts(st),
                     )
                 ]
 
@@ -158,10 +255,11 @@ class FileSession:
                                 is_dir=entry.is_dir(follow_symlinks=False),
                                 size=st.st_size,
                                 mode=st.st_mode,
+                                created_at=_extract_created_ts(st),
                             )
                         )
                     except OSError:
                         continue
 
-        entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
+        self._sort_entries(entries)
         return entries
